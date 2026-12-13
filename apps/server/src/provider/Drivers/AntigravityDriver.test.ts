@@ -25,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -38,6 +39,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import {
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  ANTIGRAVITY_UNIFIED_SESSION_ACTIVE_PREFIX,
   resolveAntigravityInstanceDirectories,
 } from "../antigravityAuthSupport.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -142,6 +144,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     name: string,
     options: {
       readonly loginRequired?: boolean;
+      /** `--login` refuses because a terminal `agy login` session is active. */
+      readonly unifiedSession?: boolean;
       /** `data` of the agent's "Internal error" response to `session/new`. */
       readonly newSessionErrorData?: unknown;
       readonly initialMode?: string;
@@ -160,6 +164,13 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         usageStdout === undefined
           ? `if [ "$1" = "usage" ]; then echo 'Error: unexpected argument "usage".' >&2; exit 1; fi`
           : `if [ "$1" = "usage" ]; then printf '%s\\n' ${shellQuote(usageStdout)}; exit 0; fi`,
+        ...(options.unifiedSession
+          ? [
+              `for arg in "$@"; do if [ "$arg" = "--login" ]; then printf '\\n%s\\n' ${shellQuote(
+                `${ANTIGRAVITY_UNIFIED_SESSION_ACTIVE_PREFIX}; run 'agy login' to sign in again`,
+              )}; exit 1; fi; done`,
+            ]
+          : []),
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
           : []),
@@ -704,6 +715,29 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         }),
     );
   }
+
+  it.effect.skipIf(windowsHost)(
+    "Google sign-in uses the terminal agy login session and says how to switch accounts",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        h.controls.selected = yield* h.makeExecutable("runtime unified", { unifiedSession: true });
+        const auth = h.instance.auth;
+        if (!auth) return yield* Effect.die("Antigravity does not expose sign-in.");
+        yield* auth.start("owner");
+        const finished = yield* auth.subscribe("owner").pipe(
+          Stream.filter((state) => state.phase === "succeeded" || state.phase === "failed"),
+          Stream.runHead,
+        );
+        expect(Option.getOrThrow(finished)).toMatchObject({
+          phase: "failed",
+          message:
+            "Antigravity uses your agy login account. To switch accounts, run agy login in a terminal.",
+        });
+        expect((yield* h.instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
+        yield* h.assertClosed;
+      }),
+  );
 
   it.effect.skipIf(windowsHost)(
     "closes refresh processes and clears account metadata when Google sign-in is required",

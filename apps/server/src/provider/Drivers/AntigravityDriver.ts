@@ -59,6 +59,7 @@ import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
+  ANTIGRAVITY_UNIFIED_SESSION_ACTIVE_PREFIX,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
@@ -888,15 +889,20 @@ export const AntigravityDriver: ProviderDriver<
         Effect.ignore,
         Effect.forkScoped,
       );
+      let unifiedSessionActive = false;
       const output = yield* child.stdout.pipe(
         Stream.decodeText(),
         Stream.splitLines,
         Stream.map((line) => line.trim()),
-        Stream.runForEach((line) =>
-          line.startsWith("https://accounts.google.com/")
-            ? input.onAuthorizationUrl(line)
-            : Effect.void,
-        ),
+        Stream.runForEach((line) => {
+          if (line.startsWith("https://accounts.google.com/")) {
+            return input.onAuthorizationUrl(line);
+          }
+          if (line.startsWith(ANTIGRAVITY_UNIFIED_SESSION_ACTIVE_PREFIX)) {
+            unifiedSessionActive = true;
+          }
+          return Effect.void;
+        }),
         Effect.forkScoped,
       );
       yield* Stream.runDrain(child.stderr).pipe(Effect.ignore, Effect.forkScoped);
@@ -912,11 +918,9 @@ export const AntigravityDriver: ProviderDriver<
           const exitCode = yield* child.exitCode.pipe(
             Effect.mapError((cause) => failed("Antigravity sign-in stopped unexpectedly.", cause)),
           );
-          if (Number(exitCode) !== 0) {
-            return yield* failed(
-              "Antigravity could not finish Google sign-in. Start sign-in again.",
-            );
-          }
+          if (Number(exitCode) === 0) return "stored";
+          if (unifiedSessionActive) return "unifiedSession";
+          return yield* failed("Antigravity could not finish Google sign-in. Start sign-in again.");
         }),
       };
     });

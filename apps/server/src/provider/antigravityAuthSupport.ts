@@ -166,6 +166,12 @@ function authSupportError(detail: string) {
 // The 1.5 CLI answers `authenticate` with this internal error when it has no sign-in and no display.
 const NATIVE_CLI_NO_BROWSER_PREFIX = "No browser is available here";
 
+/**
+ * Since 1.5.30, `agy acp --login` exits with this line while a terminal `agy login` session is
+ * active. Every profile's ACP `authenticate` then signs in with that session.
+ */
+export const ANTIGRAVITY_UNIFIED_SESSION_ACTIVE_PREFIX = "unified Google session is active";
+
 export function isAntigravitySignInRequiredError(error: unknown): boolean {
   return (
     (isAcpRequestError(error) &&

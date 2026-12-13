@@ -62,7 +62,8 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
     readonly supportsLogout?: boolean;
     readonly beforeInitialize?: Effect.Effect<void>;
     readonly forwardCallback?: Effect.Effect<void, ProviderSetupError>;
-    readonly codeLogin?: boolean;
+    /** `unifiedSession`: `--login` refuses because a terminal `agy login` session is active. */
+    readonly codeLogin?: boolean | "unifiedSession";
   } = {},
 ) {
   const loginCodes: string[] = [];
@@ -140,6 +141,12 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
     codeLogin: ({ onAuthorizationUrl }) =>
       Effect.gen(function* () {
         if (!options.codeLogin) return undefined;
+        if (options.codeLogin === "unifiedSession") {
+          return {
+            submit: () => Effect.void,
+            completed: Effect.succeed("unifiedSession" as const),
+          };
+        }
         events.push("login-open");
         yield* Effect.addFinalizer(() => Effect.sync(() => events.push("login-close")));
         yield* onAuthorizationUrl(loginUrl);
@@ -149,7 +156,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
               Effect.andThen(Deferred.succeed(loginCode, undefined)),
               Effect.asVoid,
             ),
-          completed: Deferred.await(loginCode),
+          completed: Deferred.await(loginCode).pipe(Effect.as("stored" as const)),
         };
       }),
   });
@@ -206,6 +213,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
         "catalog-published",
         "process-close",
       ]);
+    }),
+  );
+
+  it.effect("explains an expired terminal agy login session", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ codeLogin: "unifiedSession" });
+      yield* harness.auth.controller.start(owner);
+      yield* Deferred.fail(
+        harness.authenticated,
+        AcpErrors.AcpRequestError.internalError(
+          "No browser is available here (this is a remote (SSH) session, so the browser's sign-in redirect can't reach this machine).",
+        ),
+      );
+      const failed = yield* phase(harness.auth, "failed");
+      assert.equal(
+        failed.message,
+        "Antigravity could not sign in with your agy login session. Run agy login in a terminal, then try again.",
+      );
     }),
   );
 

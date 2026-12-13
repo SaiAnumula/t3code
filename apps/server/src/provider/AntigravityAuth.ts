@@ -22,6 +22,7 @@ import * as AcpErrors from "effect-acp/errors";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
   antigravityLoginResponse,
+  isAntigravitySignInRequiredError,
   parseAntigravityAuthorizationUrl,
   type AntigravityAuthorizationUrl,
 } from "./antigravityAuthSupport.ts";
@@ -46,6 +47,10 @@ const NO_RESPONSE_MESSAGE =
 const UNREACHABLE_MESSAGE =
   "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again.";
 const FORWARDING_FAILED_MESSAGE = "Could not deliver the sign-in response. Start sign-in again.";
+const UNIFIED_SESSION_MESSAGE =
+  "Antigravity uses your agy login account. To switch accounts, run agy login in a terminal.";
+const UNIFIED_SESSION_EXPIRED_MESSAGE =
+  "Antigravity could not sign in with your agy login session. Run agy login in a terminal, then try again.";
 const LOGIN_CODE_FIELD = "code";
 const isSetupError = Schema.is(ProviderSetupError);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
@@ -67,6 +72,7 @@ interface AuthFlow {
   initialized: boolean;
   callbackSent: boolean;
   codeLogin: boolean;
+  unifiedSession: boolean;
   submitCode: ((response: string) => Effect.Effect<void>) | undefined;
   fiber: Fiber.Fiber<void> | undefined;
   forwarding: Fiber.Fiber<void, ProviderSetupError> | undefined;
@@ -90,8 +96,11 @@ export interface AntigravityAuth {
 /** `agy acp --login`: it prints a Google link and reads the code the Antigravity page shows. */
 export interface AntigravityCodeLogin {
   readonly submit: (response: string) => Effect.Effect<void>;
-  /** Succeeds once the runtime has stored the sign-in. */
-  readonly completed: Effect.Effect<void, ProviderSetupError>;
+  /**
+   * Succeeds once the runtime has stored the sign-in, or with `unifiedSession` when it refused
+   * because a terminal `agy login` session already signs every profile in.
+   */
+  readonly completed: Effect.Effect<"stored" | "unifiedSession", ProviderSetupError>;
 }
 
 export type AntigravityAuthRuntime = Pick<
@@ -138,7 +147,11 @@ function visibleSnapshot(snapshot: AuthSnapshot, ownerSessionId: string): Provid
   };
 }
 
-function safeAuthFailure(cause: Cause.Cause<unknown>, usesBrowser: boolean): string {
+function safeAuthFailure(
+  cause: Cause.Cause<unknown>,
+  usesBrowser: boolean,
+  unifiedSession: boolean,
+): string {
   const error = Cause.findErrorOption(cause);
   if (Option.isSome(error)) {
     if (isSetupError(error.value)) {
@@ -171,6 +184,9 @@ function safeAuthFailure(cause: Cause.Cause<unknown>, usesBrowser: boolean): str
       if (!usesBrowser && error.value.code === -32602) {
         return "Antigravity rejected the configured credentials. Check the provider settings.";
       }
+    }
+    if (unifiedSession && isAntigravitySignInRequiredError(error.value)) {
+      return UNIFIED_SESSION_EXPIRED_MESSAGE;
     }
   }
   return usesBrowser
@@ -288,7 +304,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
             ? usesBrowser
               ? "Signed in with Google."
               : "Connected to Antigravity."
-            : safeAuthFailure(result.cause, usesBrowser),
+            : safeAuthFailure(result.cause, usesBrowser, flow.unifiedSession),
         });
       }),
     );
@@ -338,21 +354,21 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   const runSignIn = Effect.fn("AntigravityAuth.runSignIn")(
     function* (flow: AuthFlow, stopSessions: Effect.Effect<void, ProviderSetupError>) {
       yield* stopSessions.pipe(Effect.ensuring(stopOwnedProcesses));
-      const signedIn = yield* Effect.scoped(
+      const loginResult = yield* Effect.scoped(
         Effect.gen(function* () {
           const login = yield* (
             options.codeLogin?.({
               onAuthorizationUrl: (url) => receiveAuthorizationUrl(flow, url, "code"),
             }) ?? Effect.undefined
           );
-          if (login === undefined) return false;
+          if (login === undefined) return undefined;
           flow.submitCode = login.submit;
-          yield* login.completed;
-          return true;
+          return yield* login.completed;
         }),
       );
+      flow.unifiedSession = loginResult === "unifiedSession";
       const runtime = yield* options.makeRuntime(
-        signedIn
+        loginResult !== undefined
           ? {}
           : { onAuthorizationUrl: (url) => receiveAuthorizationUrl(flow, url, "loopback") },
       );
@@ -376,6 +392,10 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
         }),
       );
       yield* options.onAuthenticated(started, runtime);
+      // Clients show a flow's message only when the flow fails, so this sign-in reports its note as one.
+      if (flow.unifiedSession) {
+        return yield* setupError("start", UNIFIED_SESSION_MESSAGE);
+      }
     },
     (effect, flow, _stopSessions) =>
       effect.pipe(
@@ -479,6 +499,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
               pending: undefined,
               initialized: false,
               callbackSent: false,
+              unifiedSession: false,
               codeLogin: false,
               submitCode: undefined,
               fiber: undefined,
